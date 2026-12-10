@@ -1,0 +1,514 @@
+# Python 异步编程（面向 AI 应用开发）
+
+---
+
+## 一、概念介绍
+
+### 1.1 异步编程解决什么问题
+
+AI 应用开发的典型特征：**程序的时间几乎都花在等 I/O 上**。
+
+- 调用 LLM API（等 1~30 秒）
+- 调用向量数据库（等 10~200 毫秒）
+- 调用嵌入模型 / Rerank 模型
+- 读文件、查数据库、访问外部工具（Agent 的 Tool 调用）
+
+这些时间里 CPU 是空闲的。如果串行执行，10 个 LLM 调用每个 3 秒，就要 30 秒；如果**并发**，总共约 3 秒。
+
+- **并行（parallel）**：多个 CPU 核心同时算 → 解决 CPU 密集问题
+- **并发（concurrency）**：单线程上交替执行、等待时切换 → 解决 I/O 密集问题
+
+Python 的 `asyncio` 属于后者：**单线程 + 事件循环（Event Loop）**。
+
+### 1.2 和 Java 的对照
+
+| 概念 | Java | Python |
+|---|---|---|
+| 并发单元 | Thread / 虚拟线程 / CompletableFuture | 协程（coroutine）/ Task |
+| 调度者 | 操作系统线程调度器 | 事件循环（Event Loop，单线程） |
+| 阻塞点 | `Thread.sleep`、`Future.get()` | `await` 一个可等待对象 |
+| 并发写法 | `CompletableFuture.allOf(...)` | `asyncio.gather(...)` / `TaskGroup` |
+| 限流 | `Semaphore` | `asyncio.Semaphore` |
+| 超时 | `orTimeout(3, SECONDS)` | `asyncio.wait_for` / `asyncio.timeout` |
+
+⚠️ 最大差异：**Python 的协程是"显式传染"的**。一个函数用了 `await`，调用它的函数也必须 `async def`，一路往上传染（也叫"函数染色"问题）。Java 21 虚拟线程可以保 持同步写法，Python 不行。
+
+### 1.3 三个核心对象
+
+| 对象 | 说明 | Java 类比 |
+|---|---|---|
+| **协程对象** `coroutine` | `async def` 调用后得到的东西，**不会自动执行** | 尚未 `submit` 的 Callable |
+| **Task** | 被事件循环调度起来的协程 | `Future` / `CompletableFuture` |
+| **Future** | 表示"未来某个结果"的占位符 | `CompletableFuture` |
+
+记牢一句话：**`async def` 函数调用后只是造了一个协程对象，不 `await` 也不 `create_task`，它就永远不执行。**
+
+---
+
+## 二、技术原理
+
+### 2.1 事件循环是怎么跑起来的
+
+```
+事件循环（单线程）:
+  ┌─────────────────────────────────────────┐
+  │ ready 队列: [TaskA, TaskB, TaskC]        │
+  │                                          │
+  │  loop:                                    │
+  │    task = ready.popleft()                 │
+  │    task.run()  ──── 遇到 await ────┐      │
+  │         ▲                          │      │
+  │         │                          ▼      │
+  │         │                    I/O 未完成    │
+  │         │                    挂起该任务    │
+  │         │                    （存起续点）  │
+  │         └──── I/O 完成回调 ◄────────┘      │
+  └─────────────────────────────────────────┘
+```
+
+关键点：
+1. **只有一个线程**，因此不存在数据竞争（大多数字段不用加锁）
+2. `await` 的语义 = "我要等了，**先把控制权交还给事件循环**，等我的条件满足后再从这里恢复"
+3. 因此：**在 `async def` 里写阻塞代码（如 `time.sleep`、`requests.get`、读大文件），整个事件循环被卡死**，所有并发任务全部停摆 —— 这是新手最常见的 Bug。       
+
+### 2.2 执行流程示例
+
+```python
+async def call_llm(p):
+    resp = await http_get(...)   # ① 发起请求，挂起，让出控制权
+    return resp                 # ④ I/O 完成后恢复执行
+```
+
+三个任务 A、B、C 并发时的时间线：
+
+```
+时刻0: A 启动 → 发起网络请求 → 挂起
+时刻0: B 启动 → 发起网络请求 → 挂起
+时刻0: C 启动 → 发起网络请求 → 挂起
+时刻3: A 完成 ←──── 回调 → 恢复打印 A
+时刻3: B 完成 ←──── 回调 → 恢复打印 B
+时刻3: C 完成 ←──── 回调 → 恢复打印 C
+总耗时 ≈ 3 秒（而非 9 秒）
+```
+
+---
+
+## 三、代码示例
+
+### 示例 1：最小可运行 Demo（纯标准库）
+
+```python
+import asyncio
+import time
+
+
+async def call_llm(prompt: str, delay: float) -> str:
+    """模拟一次 LLM API 调用：delay 秒是网络等待时间"""
+    print(f"  [start] {prompt}")
+    await asyncio.sleep(delay)          # 关键：await 让出控制权
+    print(f"  [done ] {prompt}")
+    return f"关于「{prompt}」的回答"
+
+
+async def main():
+    prompts = [("Python 异步", 1.0), ("RAG 原理", 1.0), ("Agent 架构", 1.0)]
+
+    # ---- 串行：3 秒 ----
+    t0 = time.perf_counter()
+    serial = [await call_llm(p, d) for p, d in prompts]
+    print(f"串行耗时: {time.perf_counter() - t0:.2f}s\n")
+
+    # ---- 并发：1 秒 ----
+    t0 = time.perf_counter()
+    concurrent = await asyncio.gather(
+        *[call_llm(p, d) for p, d in prompts]
+    )
+    print(f"并发耗时: {time.perf_counter() - t0:.2f}s")
+    print(f"结果: {concurrent}")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())      # 入口：创建事件循环并运行
+```
+
+输出：
+
+```
+  [start] Python 异步
+  [done ] Python 异步
+  [start] RAG 原理
+  ...
+串行耗时: 3.00s
+
+  [start] Python 异步
+  [start] RAG 原理
+  [start] Agent 架构
+  [done ] Python 异步
+  [done ] RAG 原理
+  [done ] Agent 架构
+并发耗时: 1.00s
+```
+
+> 对比 Java：`asyncio.gather` ≈ `CompletableFuture.allOf(...).thenApply(...)`；`asyncio.run` ≈ 启动事件循环的 `main`。
+
+---
+
+### 示例 2：AI 应用中的真实场景 —— 并发 + 限流 + 超时 + 异常兜底
+
+线上并发调用 LLM 会遇到：**API 限流（429）、偶发超时、某个请求失败不能拖垮整批**。标准写法：
+
+```python
+import asyncio
+import random
+import time
+
+
+class RateLimiter:
+    """用信号量限制并发数，防止打爆 API 限流"""
+
+    def __init__(self, max_concurrency: int):
+        self.sem = asyncio.Semaphore(max_concurrency)
+
+    async def __aenter__(self):
+        await self.sem.acquire()
+        return self
+
+    async def __aexit__(self, *exc):
+        self.sem.release()
+
+
+async def call_llm_api(prompt: str, limiter: RateLimiter,
+                       timeout: float = 3.0) -> dict:
+    """带限流、超时、重试的 LLM 调用"""
+    async with limiter:                                   # 限制并发
+        for attempt in range(1, 4):                        # 最多重试 3 次
+            try:
+                async with asyncio.timeout(timeout):      # Python 3.11+ 超时
+                    await asyncio.sleep(random.uniform(0.5, 2.0))  # 模拟 API
+                    if random.random() < 0.2:
+                        raise RuntimeError("429 Too Many Requests")
+                return {"prompt": prompt, "ok": True, "attempt": attempt}
+            except TimeoutError:
+                print(f"  ⏱ {prompt} 超时（第 {attempt} 次）")
+            except RuntimeError as e:
+                print(f"  ⚠ {prompt} 失败: {e}（第 {attempt} 次）")
+                await asyncio.sleep(0.2 * attempt)        # 退避
+        return {"prompt": prompt, "ok": False, "error": "重试耗尽"}
+
+
+async def main():
+    limiter = RateLimiter(max_concurrency=3)   # 同时最多 3 个请求
+    prompts = [f"问题-{i}" for i in range(10)]
+
+    t0 = time.perf_counter()
+    # return_exceptions=True: 单个失败不影响整批
+    results = await asyncio.gather(
+        *[call_llm_api(p, limiter) for p in prompts],
+        return_exceptions=True,
+    )
+
+    for r in results:
+        print(r)
+    print(f"总耗时: {time.perf_counter() - t0:.2f}s")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+**关键代码解释**
+
+| 代码 | 作用 |
+|---|---|
+| `asyncio.Semaphore(3)` | 计数信号量，控制"同时在途"的请求数，等价 Java `Semaphore` |
+| `async with limiter` | 进入时 `acquire`，退出时 `release`（异常也会释放） |
+| `asyncio.timeout(3)` | 3.11+ 的超时上下文管理器，超时抛 `TimeoutError` 并取消任务 |
+| `gather(..., return_exceptions=True)` | 单个协程异常作为结果返回，不会中断其他任务 |
+| 重试 + 退避 | LLM 网关的 429/5xx 极其常见，重试是必需品 |
+
+> 如果你用的是 Python 3.10 及以下，用 `asyncio.wait_for(coro, timeout=3)` 代替 `asyncio.timeout(...)`。
+
+---
+
+### 示例 3：异步生成器 —— 处理 LLM 的流式输出
+
+这是**最能体现异步价值**的场景：让大模型"一个字一个字"地吐出来。
+
+```python
+import asyncio
+
+
+async def stream_llm(prompt: str):
+    """异步生成器：模拟 SSE 流式返回"""
+    tokens = ["异步", "编程", "让", "I/O", "等待", "变得", "廉价", "。"]
+    for tok in tokens:
+        await asyncio.sleep(0.2)     # 模拟每个 token 的网络延迟
+        yield tok
+
+
+async def print_stream(prompt: str):
+    print(f"Q: {prompt}")
+    print("A: ", end="", flush=True)
+    async for token in stream_llm(prompt):   # async for 消费异步生成器
+        print(token, end="", flush=True)
+    print("\n")
+
+
+async def main():
+    # 注意：并发流式输出会互相穿插，实际业务一般一次只开 1~2 个
+    await print_stream("什么是异步编程？")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+**要点**
+- `async def` + `yield` = **异步生成器（async generator）**
+- 消费要用 `async for`，不能用普通 `for`
+- FastAPI 的 `StreamingResponse` 正好接异步生成器 → 实现浏览器端的打字机效果
+
+---
+
+### 示例 4：真实调用 LLM API（httpx + 连接池复用）
+
+```python
+import asyncio
+import os
+
+import httpx
+
+
+BASE_URL = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
+API_KEY = os.getenv("OPENAI_API_KEY", "")
+MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+
+
+async def chat(client: httpx.AsyncClient, prompt: str,
+               sem: asyncio.Semaphore) -> str:
+    async with sem:
+        resp = await client.post(
+            f"{BASE_URL}/chat/completions",
+            headers={"Authorization": f"Bearer {API_KEY}"},
+            json={
+                "model": MODEL,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.3,
+            },
+        )
+        resp.raise_for_status()
+        return resp.json()["choices"][0]["message"]["content"]
+
+
+async def main():
+    sem = asyncio.Semaphore(5)
+    questions = [
+        "用一句话解释 RAG",
+        "用一句话解释 Agent",
+        "用一句话解释 Embedding",
+    ]
+
+    # ★ AsyncClient 一定要复用，并在 with 里管理生命周期
+    async with httpx.AsyncClient(
+        timeout=httpx.Timeout(60.0, connect=10.0),
+        limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+    ) as client:
+        results = await asyncio.gather(
+            *[chat(client, q, sem) for q in questions],
+            return_exceptions=True,
+        )
+
+    for q, r in zip(questions, results):
+        print(f"Q: {q}\nA: {r}\n")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+**为什么必须复用 `AsyncClient`？**
+- 每次新建 client = 新建连接池 + TLS 握手，几十毫秒起，高并发下灾难性
+- 官方 SDK `openai.AsyncOpenAI` 同理，应当在应用启动时创建单例
+
+用官方 SDK 的等价写法：
+
+```python
+from openai import AsyncOpenAI
+
+client = AsyncOpenAI(api_key=API_KEY, base_url=BASE_URL)
+resp = await client.chat.completions.create(
+    model=MODEL, messages=[{"role": "user", "content": prompt}]
+)
+```
+
+---
+
+### 示例 5：FastAPI 中的异步 —— 正确与错误对照
+
+```python
+import asyncio
+import time
+
+import httpx
+from fastapi import FastAPI
+from fastapi.responses import StreamingResponse
+
+app = FastAPI()
+
+# ★ 全局复用：连接池只建一次
+http_client: httpx.AsyncClient | None = None
+
+
+@app.on_event("startup")
+async def startup():
+    global http_client
+    http_client = httpx.AsyncClient(timeout=60.0)
+
+
+@app.on_event("shutdown")
+async def shutdown():
+    await http_client.aclose()
+
+
+# ✅ 正确：async 路由里只 await 异步库
+@app.get("/chat")
+async def chat(q: str):
+    r = await http_client.post("http://localhost:8000/v1/chat",
+                               json={"q": q})
+    return {"answer": r.json()}
+
+
+# ✅ 正确：同步阻塞库 → 丢到线程池，不卡事件循环
+def sync_heavy_search(q: str) -> str:
+    time.sleep(1)          # 模拟同步 SDK / 老库
+    return f"result of {q}"
+
+
+@app.get("/search")
+async def search(q: str):
+    result = await asyncio.to_thread(sync_heavy_search, q)
+    return {"result": result}
+
+
+# ✅ 正确：流式返回
+async def fake_stream(q: str):
+    for ch in f"回答：{q} 的处理结果":
+        await asyncio.sleep(0.05)
+        yield ch
+
+
+@app.get("/stream")
+async def stream(q: str):
+    return StreamingResponse(fake_stream(q), media_type="text/plain")
+
+
+# ❌ 错误示范：在 async 路由里调用同步阻塞代码
+@app.get("/bad")
+async def bad():
+    time.sleep(3)              # 整个进程被卡住 3 秒，所有请求阻塞！
+    # requests.get(...)        # 同理，也绝不能在 async 里用
+    return {"msg": "done"}
+```
+
+**路由选择速查表**
+
+| 场景 | 写法 |
+|---|---|
+| 只用异步库（httpx.AsyncClient、asyncpg、openai.Async） | `async def` + `await` |
+| 只能用同步库（requests、同步 SDK、pandas） | `async def` + `await asyncio.to_thread(...)` |
+| 纯 CPU 密集（图像处理、大模型本地推理） | `def`（FastAPI 自动放线程池）或 单独进程/服务 |
+
+---
+
+### 示例 6：TaskGroup（Python 3.11+，更现代的并发）
+
+`gather` 的老问题是：**一个任务抛异常，其余任务不会被自动取消**，容易泄漏。
+
+```python
+import asyncio
+
+
+async def worker(n: int):
+    await asyncio.sleep(1)
+    if n == 2:
+        raise ValueError(f"worker {n} 失败")
+    print(f"worker {n} 完成")
+    return n
+
+
+async def main():
+    try:
+        async with asyncio.TaskGroup() as tg:
+            for i in range(1, 4):
+                tg.create_task(worker(i))
+    except* ValueError as eg:      # ★ 注意是 except*
+        print(f"捕获到异常组: {eg.exceptions}")
+    # TaskGroup 语义：任一任务失败 → 自动取消同组其他任务
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+---
+
+## 四、注意事项
+
+### 4.1 三条铁律
+
+1. **`async def` 里禁止出现任何阻塞调用**
+   黑名单：`time.sleep`、`requests.*`、`urllib`、`open()` 读大文件、`psycopg2`、`redis-py`(同步)、`torch` 推理、`input()`。
+   违反的后果：整个进程所有并发请求全部挂起，QPS 断崖式下跌。
+
+2. **`async def` 函数调用后必须 `await` 或 `create_task`**
+   ```python
+   foo()          # ❌ 造了个协程对象，什么也没发生
+   await foo()    # ✅
+   asyncio.create_task(foo())  # ✅ 后台跑
+   ```
+   忘了会得到 `RuntimeWarning: coroutine 'foo' was never awaited`。
+
+3. **`asyncio.run()` 只能在同步入口调用一次**
+   不能嵌套，不能在已有事件循环里调用。Jupyter / IPython 里已经跑着 loop，直接用 `await main()` 即可；在 FastAPI 的异步路由里也**不能**调用 `asyncio.run`。     
+
+### 4.2 常见坑位清单
+
+| 坑 | 现象 | 解法 |
+|---|---|---|
+| 混用 `requests` | 并发变成了串行，且服务卡死 | 换 `httpx.AsyncClient` / `aiohttp` |
+| 每次请求新建 `AsyncClient`/`AsyncOpenAI` | 慢、连接耗尽 | 全局单例，`startup` 创建 `shutdown` 关闭 |
+| 无脑并发 1000 个 LLM 请求 | 429、被封号 | `asyncio.Semaphore` 限流 |
+| 无超时 | 一个慢请求挂死整批 | `asyncio.timeout` / `httpx.Timeout` |
+| 认为异步能加速 CPU 计算 | 反而更慢 | CPU 密集用 `ProcessPoolExecutor` 或 `to_thread`（注意 GIL） |
+| 在协程里用 `threading.Lock` | 死锁风险 | 用 `asyncio.Lock` / `Semaphore` / `Queue` |
+| `asyncio.create_task` 后不保存引用 | 任务被 GC 回收、异常被吞 | 存进 set，或统一用 `TaskGroup` |
+| 取消没处理 | `CancelledError` 被吞或资源没释放 | 用 `try/finally` 或 `async with` 保证清理 |
+
+### 4.3 关于 CPU 密集的正确姿势
+
+Python 有 GIL，`asyncio` 对 CPU 密集**完全无效**。可选的两种做法：
+
+```python
+import asyncio
+from concurrent.futures import ProcessPoolExecutor
+
+# 适合：本地模型分块推理、图像预处理、大文档解析
+async def run_cpu_task(data):
+    loop = asyncio.get_running_loop()
+    with ProcessPoolExecutor() as pool:
+        return await loop.run_in_executor(pool, cpu_bound_fn, data)
+```
+
+生产上更常见的做法是：**把 CPU 密集的部分拆成独立服务**（如 embedding 服务、OCR 服务），主应用只 `await` HTTP 调用，保持全链路异步。
+
+### 4.4 在 AI 应用中的落地建议
+
+- **RAG 检索阶段**：向量检索 + 关键词检索（BM25）+ 用户历史，三者用 `asyncio.gather` 并发，延迟取 max 而不是 sum
+- **Multi-Agent / 批量评估**：`Semaphore` 限流 + `retry` + `gather(return_exceptions=True)`，是跑 benchmark 的标准骨架
+- **流式对话**：外层 `async def` 路由 → `StreamingResponse(async_gen())` → 前端 SSE，端到端异步才能让"首 token 时间"最短
+- **工具调用（Function Calling）**：多个独立 tool 可以并发执行；有依赖的必须顺序 `await`
+- **可观测性**：异步栈的 traceback 会跨任务，建议接入 `OpenTelemetry` 做 context 传播，否则排障会非常痛苦
+
+---
+
+**一句话总结**：Python 异步的本质是"**单线程 + 事件循环 + 在 await 处主动让出控制权**"，它的舞台是 I/O 密集的 AI 应用；用好它的三件套是 **`gather` 做并发、`Semaphore` 做限流、`timeout` 做兜底**，而最大的敌人只有一个 —— **在 `async def` 里偷偷写了阻塞代码**。
